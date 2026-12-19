@@ -7,12 +7,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 from typing import Any
 import yaml
 
 
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+PROFILE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SLUG_FILENAME = ".slug"
 PREFERRED_KEY_ORDER = (
     "model",
     "reasoningEffort",
@@ -88,6 +91,19 @@ class AgentEntry:
 
 
 @dataclass
+class AgentProfile:
+    """Represents an agents directory profile (active `agents/` or inactive `agents-<slug>/`)."""
+
+    slug: str
+    path: Path
+    is_active: bool
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.slug} (Active)" if self.is_active else self.slug
+
+
+@dataclass
 class ConfigScope:
     """Represents the active OpenCode configuration root and all discovered agents."""
 
@@ -97,6 +113,21 @@ class ConfigScope:
     agents_dir: Path | None = None
     agents_json_key: str = "agents"
     agents: list[AgentEntry] = field(default_factory=list)
+    profiles: list[AgentProfile] = field(default_factory=list)
+    selected_profile: AgentProfile | None = None
+
+    @property
+    def profiles_base_dir(self) -> Path:
+        if self.agents_dir is not None:
+            return self.agents_dir.parent
+        dot_opencode = self.root_dir / ".opencode"
+        if dot_opencode.is_dir():
+            return dot_opencode
+        return self.root_dir
+
+    @property
+    def is_viewing_inactive_profile(self) -> bool:
+        return self.selected_profile is not None and not self.selected_profile.is_active
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +802,48 @@ def _load_agents_from_dir(agents_dir: Path) -> list[AgentEntry]:
     return entries
 
 
+def _read_profile_slug(profile_dir: Path, fallback: str) -> str:
+    slug_path = profile_dir / SLUG_FILENAME
+    if slug_path.is_file():
+        try:
+            for line in slug_path.read_text(encoding="utf-8").splitlines():
+                candidate = line.strip()
+                if candidate and PROFILE_SLUG_RE.match(candidate):
+                    return candidate
+        except OSError:
+            pass
+    return fallback
+
+
+def discover_profiles(base_dir: Path) -> list[AgentProfile]:
+    """Discover active `agents/` and inactive `agents-*` profile directories in base_dir."""
+    if not base_dir.is_dir():
+        return []
+
+    profiles: list[AgentProfile] = []
+    active_dir = base_dir / "agents"
+    if active_dir.is_dir():
+        slug = _read_profile_slug(active_dir, fallback="default")
+        profiles.append(AgentProfile(slug=slug, path=active_dir.resolve(), is_active=True))
+
+    inactive: list[AgentProfile] = []
+    for child in sorted(base_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not child.is_dir():
+            continue
+        if child.name.startswith("agents-") and len(child.name) > len("agents-"):
+            suffix = child.name[len("agents-"):]
+            slug = _read_profile_slug(child, fallback=suffix)
+            inactive.append(AgentProfile(slug=slug, path=child.resolve(), is_active=False))
+
+    inactive.sort(key=lambda p: p.slug.lower())
+    profiles.extend(inactive)
+    return profiles
+
+
+def _is_agents_profile_dir_name(name: str) -> bool:
+    return name == "agents" or (name.startswith("agents-") and len(name) > len("agents-"))
+
+
 def resolve_config_scope(
     config_arg: str | Path | None = None,
     cwd: Path | None = None,
@@ -788,18 +861,25 @@ def resolve_config_scope(
     if config_arg is not None:
         target = Path(config_arg).expanduser().resolve()
         if target.is_dir():
-            root_dir = target
-            label = target.name or str(target)
-            json_path = _pick_json_in_dir(target) or _pick_json_in_dir(target / ".opencode")
-            if (target / "agents").is_dir():
-                agents_dir = target / "agents"
-            elif (target / ".opencode" / "agents").is_dir():
-                agents_dir = target / ".opencode" / "agents"
-            elif target.name == "agents":
+            if _is_agents_profile_dir_name(target.name):
                 agents_dir = target
-                json_path = _pick_json_in_dir(target.parent)
-            elif json_path is None:
-                json_path = target / "opencode.jsonc"
+                root_dir = target.parent
+                label = root_dir.name or str(root_dir)
+                json_path = _pick_json_in_dir(root_dir)
+            else:
+                root_dir = target
+                label = target.name or str(target)
+                json_path = _pick_json_in_dir(target) or _pick_json_in_dir(target / ".opencode")
+                if (target / "agents").is_dir():
+                    agents_dir = target / "agents"
+                elif (target / ".opencode" / "agents").is_dir():
+                    agents_dir = target / ".opencode" / "agents"
+                else:
+                    discovered = discover_profiles(target) or discover_profiles(target / ".opencode")
+                    if discovered:
+                        agents_dir = discovered[0].path
+                    elif json_path is None:
+                        json_path = target / "opencode.jsonc"
         elif target.suffix.lower() in (".json", ".jsonc"):
             json_path = target
             root_dir = target.parent
@@ -813,7 +893,7 @@ def resolve_config_scope(
             if not target.exists():
                 raise ConfigError(f"Config file does not exist: {target}")
             agents_dir = target.parent
-            root_dir = target.parent.parent if target.parent.name == "agents" else target.parent
+            root_dir = target.parent.parent if _is_agents_profile_dir_name(target.parent.name) else target.parent
             label = root_dir.name or str(root_dir)
             json_path = _pick_json_in_dir(root_dir)
         else:
@@ -833,14 +913,29 @@ def resolve_config_scope(
             root_dir = home_opencode
             label = "Global (~/.config/opencode)"
             json_path = _pick_json_in_dir(home_opencode) or (home_opencode / "opencode.jsonc")
-            global_agents = home_opencode / "agents"
-            agents_dir = global_agents if global_agents.is_dir() else None
+            discovered = discover_profiles(home_opencode)
+            agents_dir = discovered[0].path if discovered else None
 
     return load_scope(ConfigScope(label=label, root_dir=root_dir, json_path=json_path, agents_dir=agents_dir))
 
 
 def load_scope(scope: ConfigScope) -> ConfigScope:
-    """Load or reload all agents belonging to a ConfigScope."""
+    """Load or reload all agents and discovered profiles belonging to a ConfigScope."""
+    profiles = discover_profiles(scope.profiles_base_dir)
+    scope.profiles = profiles
+
+    selected: AgentProfile | None = None
+    if scope.agents_dir is not None:
+        resolved_dir = scope.agents_dir.resolve()
+        for prof in profiles:
+            if prof.path.resolve() == resolved_dir:
+                selected = prof
+                break
+    if selected is None and profiles:
+        selected = profiles[0]
+        scope.agents_dir = selected.path
+    scope.selected_profile = selected
+
     entries: list[AgentEntry] = []
     json_key = scope.agents_json_key
 
@@ -855,6 +950,135 @@ def load_scope(scope: ConfigScope) -> ConfigScope:
     scope.agents_json_key = json_key
     scope.agents = entries
     return scope
+
+
+def select_profile(scope: ConfigScope, profile_path: Path) -> ConfigScope:
+    """Switch the scope's viewed agents directory to another profile without activating it."""
+    target = profile_path.resolve()
+    if not target.is_dir():
+        raise ConfigError(f"Profile directory does not exist: {target}")
+    scope.agents_dir = target
+    return load_scope(scope)
+
+
+def activate_profile(scope: ConfigScope, target_profile: AgentProfile) -> ConfigScope:
+    """Activate an inactive `agents-<slug>/` profile by swapping it with `agents/` using `.slug`."""
+    target_path = target_profile.path.resolve()
+    if not target_path.is_dir():
+        raise ConfigError(f"Profile directory does not exist: {target_path}")
+
+    base_dir = target_path.parent
+    active_dir = (base_dir / "agents").resolve()
+
+    if target_path == active_dir:
+        scope.agents_dir = active_dir
+        return load_scope(scope)
+
+    target_slug = _read_profile_slug(target_path, fallback=target_profile.slug)
+    if not PROFILE_SLUG_RE.match(target_slug):
+        raise ConfigError(f"Invalid profile slug '{target_slug}'.")
+
+    # Ensure target has a .slug file before activating.
+    target_slug_file = target_path / SLUG_FILENAME
+    if not target_slug_file.is_file():
+        atomic_write_text(target_slug_file, f"{target_slug}\n")
+
+    if active_dir.exists():
+        if not active_dir.is_dir():
+            raise ConfigError(f"Active path '{active_dir}' is not a directory.")
+        old_slug = _read_profile_slug(active_dir, fallback="default")
+        if not PROFILE_SLUG_RE.match(old_slug):
+            raise ConfigError(f"Active profile has invalid slug '{old_slug}'.")
+        dest_old = (base_dir / f"agents-{old_slug}").resolve()
+        if dest_old.exists():
+            raise ConfigError(
+                f"Cannot deactivate current profile '{old_slug}': '{dest_old.name}' already exists."
+            )
+
+        old_slug_file = active_dir / SLUG_FILENAME
+        if not old_slug_file.is_file():
+            atomic_write_text(old_slug_file, f"{old_slug}\n")
+
+        try:
+            active_dir.rename(dest_old)
+        except OSError as exc:
+            raise ConfigError(f"Failed to move active profile to '{dest_old.name}': {exc}") from exc
+
+        try:
+            target_path.rename(active_dir)
+        except OSError as exc:
+            try:
+                dest_old.rename(active_dir)
+            except OSError:
+                pass
+            raise ConfigError(f"Failed to activate profile '{target_slug}': {exc}") from exc
+    else:
+        try:
+            target_path.rename(active_dir)
+        except OSError as exc:
+            raise ConfigError(f"Failed to activate profile '{target_slug}': {exc}") from exc
+
+    scope.agents_dir = active_dir
+    return load_scope(scope)
+
+
+def create_profile(
+    scope: ConfigScope,
+    slug: str,
+    clone_from: AgentProfile | None = None,
+) -> AgentProfile:
+    """Create a new inactive `agents-<slug>/` profile, optionally cloning `.md` agents."""
+    clean_slug = slug.strip()
+    if not clean_slug or not PROFILE_SLUG_RE.match(clean_slug):
+        raise ConfigError(
+            "Profile slug must start with a letter or digit and use only letters, digits, '.', '_', or '-'."
+        )
+
+    base_dir = scope.profiles_base_dir
+    target_dir = (base_dir / f"agents-{clean_slug}").resolve()
+
+    existing_profiles = discover_profiles(base_dir)
+    if target_dir.exists() or any(p.slug.lower() == clean_slug.lower() for p in existing_profiles):
+        raise ConfigError(f"Profile '{clean_slug}' already exists.")
+
+    try:
+        target_dir.mkdir(parents=True, exist_ok=False)
+        if clone_from is not None and clone_from.path.is_dir():
+            for md_path in sorted(clone_from.path.glob("*.md")):
+                if md_path.is_file():
+                    shutil.copy2(md_path, target_dir / md_path.name)
+        atomic_write_text(target_dir / SLUG_FILENAME, f"{clean_slug}\n")
+    except OSError as exc:
+        if target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+        raise ConfigError(f"Failed to create profile '{clean_slug}': {exc}") from exc
+
+    scope.agents_dir = target_dir
+    load_scope(scope)
+    if scope.selected_profile is None:
+        raise ConfigError(f"Created profile '{clean_slug}', but failed to reload it.")
+    return scope.selected_profile
+
+
+def delete_profile(scope: ConfigScope, profile: AgentProfile) -> ConfigScope:
+    """Delete an inactive `agents-<slug>/` profile directory."""
+    target_path = profile.path.resolve()
+    if profile.is_active or target_path.name == "agents":
+        raise ConfigError("Cannot delete the active profile. Activate another profile first.")
+    if not target_path.name.startswith("agents-") or not target_path.is_dir():
+        raise ConfigError(f"Invalid profile directory: {target_path}")
+
+    base_dir = target_path.parent
+    try:
+        shutil.rmtree(target_path)
+    except OSError as exc:
+        raise ConfigError(f"Failed to delete profile '{profile.slug}': {exc}") from exc
+
+    if scope.agents_dir is not None and scope.agents_dir.resolve() == target_path:
+        active_dir = base_dir / "agents"
+        scope.agents_dir = active_dir if active_dir.is_dir() else None
+
+    return load_scope(scope)
 
 
 def save_agent_from_yaml(entry: AgentEntry, yaml_text: str) -> AgentEntry:

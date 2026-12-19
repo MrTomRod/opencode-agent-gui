@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 import shutil
 from typing import Callable
@@ -10,6 +12,35 @@ import gi
 
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
+
+
+def _is_port_in_use_error(detail: str) -> bool:
+    lowered = detail.lower()
+    return "already in use" in lowered or "managed service port" in lowered
+
+
+def _load_service_connection(service_json_path: Path | None = None) -> tuple[str, str | None] | None:
+    """Read local server URL and optional password from ~/.config/opencode/service.json."""
+    path = service_json_path or (Path.home() / ".config" / "opencode" / "service.json")
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    port = data.get("port", 4096)
+    if not isinstance(port, int) or port <= 0:
+        port = 4096
+    hostname = data.get("hostname", "127.0.0.1")
+    if not isinstance(hostname, str) or not hostname.strip() or hostname.strip() in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    else:
+        host = hostname.strip()
+    password = data.get("password")
+    pwd = password if isinstance(password, str) and password else None
+    return f"http://{host}:{port}", pwd
 
 
 def find_opencode_executable(override: str | None = None) -> str | None:
@@ -46,6 +77,7 @@ def _run_opencode_async(
     callback: Callable[[bool, str, str], None],
     cancellable: Gio.Cancellable | None = None,
     executable: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> Gio.Subprocess | None:
     exe = find_opencode_executable(executable)
     if not exe:
@@ -56,7 +88,13 @@ def _run_opencode_async(
 
     flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
     try:
-        proc = Gio.Subprocess.new([exe, *args], flags)
+        if extra_env:
+            launcher = Gio.SubprocessLauncher.new(flags)
+            for key, val in extra_env.items():
+                launcher.setenv(key, val, True)
+            proc = launcher.spawnv([exe, *args])
+        else:
+            proc = Gio.Subprocess.new([exe, *args], flags)
     except GLib.Error as exc:
         msg = exc.message
         GLib.idle_add(lambda: (callback(False, "", f"Failed to launch opencode: {msg}"), False)[1])
@@ -89,29 +127,63 @@ def fetch_models_async(
     cancellable: Gio.Cancellable | None = None,
     executable: str | None = None,
 ) -> Gio.Subprocess | None:
-    """Run `opencode models` asynchronously and deliver (models, error) on the main loop."""
+    """Run `opencode models --standalone` asynchronously and deliver (models, error) on the main loop.
+
+    Uses `--standalone` so listing models never collides with a manually running `opencode serve`
+    or attempts to start the managed background service on port 4096.
+    """
 
     def _on_finished(ok: bool, stdout: str, detail: str) -> None:
         if not ok:
             callback(None, f"`opencode models` failed: {detail}")
             return
-        models = parse_models_output(stdout)
-        callback(models, None)
+        callback(parse_models_output(stdout), None)
 
-    return _run_opencode_async(["models"], _on_finished, cancellable=cancellable, executable=executable)
+    return _run_opencode_async(
+        ["models", "--standalone"],
+        _on_finished,
+        cancellable=cancellable,
+        executable=executable,
+    )
 
 
 def reload_opencode_async(
     callback: Callable[[bool, str | None], None],
     cancellable: Gio.Cancellable | None = None,
     executable: str | None = None,
+    service_json_path: Path | None = None,
 ) -> Gio.Subprocess | None:
-    """Run `opencode reload` asynchronously and deliver (ok, detail) on the main loop."""
+    """Run `opencode reload` asynchronously and deliver (ok, detail) on the main loop.
 
-    def _on_finished(ok: bool, stdout: str, detail: str) -> None:
+    Falls back to targeting the running local server from `service.json` via `--server` if
+    the managed background service port is already occupied by `opencode serve`.
+    """
+
+    def _on_server_finished(ok: bool, stdout: str, detail: str) -> None:
         if not ok:
             callback(False, f"`opencode reload` failed: {detail}")
             return
         callback(True, stdout.strip() or None)
+
+    def _on_finished(ok: bool, stdout: str, detail: str) -> None:
+        if ok:
+            callback(True, stdout.strip() or None)
+            return
+        if _is_port_in_use_error(detail):
+            conn = _load_service_connection(service_json_path)
+            if conn is not None:
+                url, password = conn
+                extra_env: dict[str, str] | None = None
+                if password and not os.environ.get("OPENCODE_PASSWORD"):
+                    extra_env = {"OPENCODE_PASSWORD": password}
+                _run_opencode_async(
+                    ["reload", "--server", url],
+                    _on_server_finished,
+                    cancellable=cancellable,
+                    executable=executable,
+                    extra_env=extra_env,
+                )
+                return
+        callback(False, f"`opencode reload` failed: {detail}")
 
     return _run_opencode_async(["reload"], _on_finished, cancellable=cancellable, executable=executable)

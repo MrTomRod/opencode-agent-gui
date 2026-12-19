@@ -13,16 +13,22 @@ from gi.repository import Adw, Gio, GLib, Gtk
 
 from config_store import (
     AGENT_NAME_RE,
+    PROFILE_SLUG_RE,
     AgentEntry,
+    AgentProfile,
     ConfigError,
     ConfigScope,
     YamlValidationError,
+    activate_profile,
     agent_to_yaml,
     create_agent,
+    create_profile,
     delete_agent,
+    delete_profile,
     load_scope,
     resolve_config_scope,
     save_agent_from_yaml,
+    select_profile,
 )
 from editor import YamlEditorView, filter_models
 from opencode_cli import fetch_models_async, reload_opencode_async
@@ -98,9 +104,10 @@ class AddAgentDialog(Adw.Dialog):
         self._mode_row.set_selected(0)
         group.add(self._mode_row)
 
+        agents_dir_label = scope.agents_dir.name if scope.agents_dir is not None else "agents"
         format_model = Gtk.StringList.new(
             [
-                "Markdown (agents/<name>.md)",
+                f"Markdown ({agents_dir_label}/<name>.md)",
                 f"Config ({scope.json_path.name if scope.json_path else 'opencode.jsonc'})",
             ]
         )
@@ -228,6 +235,96 @@ class AddAgentDialog(Adw.Dialog):
         self._on_created(entry)
 
 
+class CreateProfileDialog(Adw.Dialog):
+    """Modal dialog to create a new inactive `agents-<slug>/` profile."""
+
+    def __init__(
+        self,
+        scope: ConfigScope,
+        on_created: callable,
+    ) -> None:
+        super().__init__()
+        self._scope = scope
+        self._on_created = on_created
+
+        self.set_title("New Agent Profile")
+        self.set_content_width(420)
+        self.set_content_height(260)
+
+        toolbar_view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_end_title_buttons(False)
+        header.set_show_start_title_buttons(False)
+
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.connect("clicked", lambda *_: self.close())
+        header.pack_start(cancel_btn)
+
+        create_btn = Gtk.Button(label="Create")
+        create_btn.add_css_class("suggested-action")
+        create_btn.connect("clicked", self._on_create_clicked)
+        header.pack_end(create_btn)
+
+        toolbar_view.add_top_bar(header)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        content.set_margin_top(16)
+        content.set_margin_bottom(16)
+        content.set_margin_start(16)
+        content.set_margin_end(16)
+
+        self._error_label = Gtk.Label(xalign=0.0, wrap=True)
+        self._error_label.add_css_class("error")
+        self._error_label.set_visible(False)
+        content.append(self._error_label)
+
+        group = Adw.PreferencesGroup()
+
+        self._slug_row = Adw.EntryRow(title="Profile Slug (e.g. openai, google)")
+        self._slug_row.connect("changed", lambda *_: self._error_label.set_visible(False))
+        self._slug_row.connect("entry-activated", self._on_create_clicked)
+        group.add(self._slug_row)
+
+        current_prof = scope.selected_profile
+        self._clone_row = Adw.SwitchRow(
+            title="Clone from current profile",
+            subtitle=f"Copy .md agents from '{current_prof.slug}'"
+            if current_prof is not None
+            else "Start with an empty agents directory",
+        )
+        self._clone_row.set_active(current_prof is not None)
+        self._clone_row.set_sensitive(current_prof is not None)
+        group.add(self._clone_row)
+
+        content.append(group)
+        toolbar_view.set_content(content)
+        self.set_child(toolbar_view)
+        self._slug_row.grab_focus()
+
+    def _show_error(self, msg: str) -> None:
+        self._error_label.set_text(msg)
+        self._error_label.set_visible(True)
+
+    def _on_create_clicked(self, *_args: object) -> None:
+        slug = self._slug_row.get_text().strip()
+        if not slug or not PROFILE_SLUG_RE.match(slug):
+            self._show_error(
+                "Slug must start with a letter or digit and use only letters, digits, '.', '_', or '-'."
+            )
+            self._slug_row.grab_focus()
+            return
+
+        clone_from = self._scope.selected_profile if self._clone_row.get_active() else None
+        try:
+            profile = create_profile(self._scope, slug=slug, clone_from=clone_from)
+        except ConfigError as exc:
+            self._show_error(str(exc))
+            return
+
+        self.close()
+        self._on_created(profile)
+
+
 class MainWindow(Adw.ApplicationWindow):
     """Primary two-pane Libadwaita window for OpenCode agent configuration."""
 
@@ -243,6 +340,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._selected_entry: AgentEntry | None = None
         self._row_map: dict[str, Adw.ActionRow] = {}
         self._suppress_row_selection = False
+        self._suppress_profile_selection = False
+        self._delete_profile_action: Gio.SimpleAction | None = None
         self._allow_close = False
 
         self._toast_overlay = Adw.ToastOverlay()
@@ -290,8 +389,38 @@ class MainWindow(Adw.ApplicationWindow):
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
+        # Profile selector bar
+        self._profile_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._profile_bar.set_margin_top(6)
+        self._profile_bar.set_margin_start(10)
+        self._profile_bar.set_margin_end(10)
+
+        profile_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._profile_dropdown = Gtk.DropDown(hexpand=True)
+        self._profile_dropdown.set_tooltip_text("Select agent profile (agents / agents-*)")
+        self._profile_dropdown.connect("notify::selected", self._on_profile_dropdown_changed)
+        profile_row.append(self._profile_dropdown)
+
+        profile_menu = Gio.Menu()
+        profile_menu.append("New Profile…", "win.new-profile")
+        profile_menu.append("Delete Profile…", "win.delete-profile")
+        profile_menu_btn = Gtk.MenuButton(
+            icon_name="view-more-symbolic",
+            tooltip_text="Manage Agent Profiles",
+        )
+        profile_menu_btn.set_menu_model(profile_menu)
+        profile_row.append(profile_menu_btn)
+        self._profile_bar.append(profile_row)
+
+        self._activate_profile_btn = Gtk.Button(label="Activate Profile")
+        self._activate_profile_btn.add_css_class("suggested-action")
+        self._activate_profile_btn.set_visible(False)
+        self._activate_profile_btn.connect("clicked", lambda *_: self._on_activate_profile_clicked())
+        self._profile_bar.append(self._activate_profile_btn)
+
+        box.append(self._profile_bar)
+
         self._search_entry = Gtk.SearchEntry(placeholder_text="Filter agents…")
-        self._search_entry.set_margin_top(6)
         self._search_entry.set_margin_start(10)
         self._search_entry.set_margin_end(10)
         self._search_entry.connect("search-changed", lambda *_: self._apply_sidebar_filter())
@@ -352,6 +481,12 @@ class MainWindow(Adw.ApplicationWindow):
         content_toolbar.add_top_bar(header)
 
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        self._inactive_banner = Adw.Banner()
+        self._inactive_banner.set_button_label("Activate")
+        self._inactive_banner.set_revealed(False)
+        self._inactive_banner.connect("button-clicked", lambda *_: self._on_activate_profile_clicked())
+        main_box.append(self._inactive_banner)
 
         self._banner = Adw.Banner()
         self._banner.set_button_label("Dismiss")
@@ -432,11 +567,15 @@ class MainWindow(Adw.ApplicationWindow):
             "open-folder": self._on_action_open_folder,
             "reload-disk": lambda *_: self._confirm_then_run(self.reload_scope_from_disk),
             "refresh-models": lambda *_: self.refresh_models(),
+            "new-profile": lambda *_: self.open_create_profile_dialog(),
+            "delete-profile": lambda *_: self._confirm_delete_profile(),
         }
         for name, cb in actions.items():
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", cb)
             self.add_action(act)
+            if name == "delete-profile":
+                self._delete_profile_action = act
 
     # ------------------------------------------------------------------
     # Scope loading & sidebar management
@@ -471,10 +610,12 @@ class MainWindow(Adw.ApplicationWindow):
 
             if self._scope is None:
                 self._sidebar_title.set_subtitle("No config")
+                self._refresh_profile_controls()
                 self._show_empty_editor()
                 return
 
             self._sidebar_title.set_subtitle(self._scope.label)
+            self._refresh_profile_controls()
 
             for entry in self._scope.agents:
                 row = self._build_agent_row(entry)
@@ -526,10 +667,211 @@ class MainWindow(Adw.ApplicationWindow):
     def _apply_sidebar_filter(self) -> None:
         self._agent_list.invalidate_filter()
 
+    def _refresh_profile_controls(self) -> None:
+        self._suppress_profile_selection = True
+        try:
+            if self._scope is None or not self._scope.profiles:
+                self._profile_dropdown.set_model(Gtk.StringList.new(["No profiles"]))
+                self._profile_dropdown.set_sensitive(False)
+                self._activate_profile_btn.set_visible(False)
+                self._inactive_banner.set_revealed(False)
+                if self._delete_profile_action is not None:
+                    self._delete_profile_action.set_enabled(False)
+                return
+
+            labels = [prof.display_name for prof in self._scope.profiles]
+            existing_model = self._profile_dropdown.get_model()
+            existing_labels = (
+                [existing_model.get_string(i) for i in range(existing_model.get_n_items())]
+                if isinstance(existing_model, Gtk.StringList)
+                else None
+            )
+            if existing_labels != labels:
+                self._profile_dropdown.set_model(Gtk.StringList.new(labels))
+            self._profile_dropdown.set_sensitive(True)
+
+            selected_idx = 0
+            if self._scope.selected_profile is not None:
+                for idx, prof in enumerate(self._scope.profiles):
+                    if prof.path == self._scope.selected_profile.path:
+                        selected_idx = idx
+                        break
+            if self._profile_dropdown.get_selected() != selected_idx:
+                self._profile_dropdown.set_selected(selected_idx)
+
+            inactive = self._scope.is_viewing_inactive_profile
+            sel = self._scope.selected_profile
+            if inactive and sel is not None:
+                self._activate_profile_btn.set_label(f"Activate '{sel.slug}'")
+                self._activate_profile_btn.set_visible(True)
+                self._inactive_banner.set_title(
+                    f"Viewing inactive profile '{sel.slug}' — edits save to {sel.path.name}/ without reloading OpenCode"
+                )
+                self._inactive_banner.set_revealed(True)
+            else:
+                self._activate_profile_btn.set_visible(False)
+                self._inactive_banner.set_revealed(False)
+
+            if self._delete_profile_action is not None:
+                self._delete_profile_action.set_enabled(inactive)
+        finally:
+            self._suppress_profile_selection = False
+
+    def _entry_requires_reload(self, entry: AgentEntry | None) -> bool:
+        if entry is None:
+            return True
+        if entry.origin == "jsonc":
+            return True
+        return not (self._scope is not None and self._scope.is_viewing_inactive_profile)
+
+    def _update_save_button_label(self, entry: AgentEntry | None) -> None:
+        if self._entry_requires_reload(entry):
+            self._save_btn.set_label("Save & Reload")
+            self._save_btn.set_tooltip_text(
+                "Validate, save atomically, and run `opencode reload` (Ctrl+S)"
+            )
+        else:
+            self._save_btn.set_label("Save")
+            self._save_btn.set_tooltip_text(
+                "Validate and save atomically to inactive profile (Ctrl+S)"
+            )
+
+    def _on_profile_dropdown_changed(self, dropdown: Gtk.DropDown, _pspec: object) -> None:
+        if self._suppress_profile_selection or self._scope is None:
+            return
+        idx = dropdown.get_selected()
+        if idx < 0 or idx >= len(self._scope.profiles):
+            return
+        target_profile = self._scope.profiles[idx]
+        if (
+            self._scope.selected_profile is not None
+            and target_profile.path == self._scope.selected_profile.path
+        ):
+            return
+
+        if self._selected_entry is not None and self._editor.is_dirty():
+            # Restore visual selection while prompting user.
+            self._refresh_profile_controls()
+            self._prompt_unsaved_changes(
+                self._selected_entry.name,
+                on_proceed=lambda: self._switch_to_profile(target_profile),
+            )
+            return
+
+        self._switch_to_profile(target_profile)
+
+    def _switch_to_profile(self, profile: AgentProfile) -> None:
+        if self._scope is None:
+            return
+        prev_name = self._selected_entry.name if self._selected_entry else None
+        try:
+            select_profile(self._scope, profile.path)
+        except ConfigError as exc:
+            self._show_banner(str(exc))
+            self._refresh_profile_controls()
+            return
+        self._banner.set_revealed(False)
+        next_id = None
+        if prev_name is not None:
+            for entry in self._scope.agents:
+                if entry.name == prev_name:
+                    next_id = entry.entry_id
+                    break
+        self._populate_sidebar(select_entry_id=next_id)
+
+    def _on_activate_profile_clicked(self) -> None:
+        if self._scope is None or self._scope.selected_profile is None:
+            return
+        target = self._scope.selected_profile
+        if target.is_active:
+            return
+
+        def _do_activate() -> None:
+            if self._scope is None:
+                return
+            prev_name = self._selected_entry.name if self._selected_entry else None
+            try:
+                activate_profile(self._scope, target)
+            except ConfigError as exc:
+                self._show_banner(str(exc))
+                return
+            self._banner.set_revealed(False)
+            next_id = None
+            if prev_name is not None:
+                for entry in self._scope.agents:
+                    if entry.name == prev_name:
+                        next_id = entry.entry_id
+                        break
+            self._populate_sidebar(select_entry_id=next_id)
+
+            def _on_reloaded(ok: bool, detail: str | None) -> None:
+                if ok:
+                    self.show_toast(f"Activated profile '{target.slug}' and reloaded OpenCode")
+                else:
+                    self.show_toast(f"Activated profile '{target.slug}' (reload warning)")
+                    self._show_banner(detail or "Activated profile, but `opencode reload` failed.")
+
+            reload_opencode_async(_on_reloaded)
+
+        self._confirm_then_run(_do_activate)
+
+    def open_create_profile_dialog(self) -> None:
+        if self._scope is None:
+            return
+
+        def _show_dialog() -> None:
+            if self._scope is None:
+                return
+            dlg = CreateProfileDialog(scope=self._scope, on_created=self._on_profile_created)
+            dlg.present(self)
+
+        self._confirm_then_run(_show_dialog)
+
+    def _on_profile_created(self, profile: AgentProfile) -> None:
+        self._populate_sidebar(select_entry_id=None)
+        self.show_toast(f"Created profile '{profile.slug}' ({profile.path.name}/)")
+
+    def _confirm_delete_profile(self) -> None:
+        if self._scope is None or self._scope.selected_profile is None:
+            return
+        profile = self._scope.selected_profile
+        if profile.is_active:
+            self._show_banner("Cannot delete the active profile. Activate another profile first.")
+            return
+
+        def _show_confirm() -> None:
+            dialog = Adw.AlertDialog(
+                heading=f"Delete profile '{profile.slug}'?",
+                body=f"This will permanently remove {_shorten_path(profile.path)} and all agents inside it.",
+            )
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("delete", "Delete")
+            dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+
+            def _on_resp(_dlg: Adw.AlertDialog, response: str) -> None:
+                if response != "delete" or self._scope is None:
+                    return
+                try:
+                    delete_profile(self._scope, profile)
+                except ConfigError as exc:
+                    self._show_banner(str(exc))
+                    return
+                self._editor.mark_clean()
+                self._populate_sidebar(select_entry_id=None)
+                self.show_toast(f"Deleted profile '{profile.slug}'")
+
+            dialog.connect("response", _on_resp)
+            dialog.present(self)
+
+        self._confirm_then_run(_show_confirm)
+
     def _show_empty_editor(self) -> None:
         self._selected_entry = None
         self._content_title.set_title("No Agent Selected")
         self._content_title.set_subtitle(_shorten_path(self._scope.root_dir) if self._scope else "")
+        self._update_save_button_label(None)
         self._save_btn.set_sensitive(False)
         self._delete_btn.set_sensitive(False)
         self._editor.load_text("")
@@ -541,6 +883,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._content_title.set_title(entry.name)
         self._content_title.set_subtitle(_shorten_path(entry.source_path))
         self._editor.load_text(agent_to_yaml(entry.data))
+        self._update_save_button_label(entry)
         self._save_btn.set_sensitive(True)
         self._delete_btn.set_sensitive(True)
         self._content_stack.set_visible_child_name("editor")
@@ -607,13 +950,20 @@ class MainWindow(Adw.ApplicationWindow):
             self._hint_label.set_text("")
 
     def _prompt_unsaved_changes(self, agent_name: str, on_proceed: callable) -> None:
+        will_reload = self._entry_requires_reload(self._selected_entry)
+        save_label = "Save & Reload" if will_reload else "Save"
+        body_text = (
+            "You have modified this agent's YAML without saving. Save and reload OpenCode before continuing?"
+            if will_reload
+            else "You have modified this agent's YAML without saving. Save changes before continuing?"
+        )
         dialog = Adw.AlertDialog(
             heading=f"Unsaved changes for '{agent_name}'",
-            body="You have modified this agent's YAML without saving. Save and reload OpenCode before continuing?",
+            body=body_text,
         )
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("discard", "Discard")
-        dialog.add_response("save", "Save & Reload")
+        dialog.add_response("save", save_label)
         dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response("save")
@@ -682,6 +1032,15 @@ class MainWindow(Adw.ApplicationWindow):
             self._update_row_labels(row, entry, dirty=False)
 
         model_label = entry.model_display
+        if not self._entry_requires_reload(entry):
+            profile_slug = (
+                self._scope.selected_profile.slug
+                if self._scope is not None and self._scope.selected_profile is not None
+                else "inactive"
+            )
+            self.show_toast(f"Saved {entry.name} → {model_label} (inactive profile '{profile_slug}')")
+            return True
+
         self._save_btn.set_sensitive(False)
 
         def _on_reloaded(ok: bool, detail: str | None) -> None:
@@ -737,7 +1096,8 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_agent_created(self, entry: AgentEntry) -> None:
         self._populate_sidebar(select_entry_id=entry.entry_id)
         self.show_toast(f"Created agent '{entry.name}' → {entry.model_display}")
-        reload_opencode_async(lambda ok, detail: None if ok else self._show_banner(detail or "Reload failed"))
+        if self._entry_requires_reload(entry):
+            reload_opencode_async(lambda ok, detail: None if ok else self._show_banner(detail or "Reload failed"))
 
     def _confirm_delete_agent(self) -> None:
         if self._scope is None or self._selected_entry is None:
@@ -764,7 +1124,8 @@ class MainWindow(Adw.ApplicationWindow):
             self._editor.mark_clean()
             self._populate_sidebar(select_entry_id=None)
             self.show_toast(f"Deleted agent '{entry.name}'")
-            reload_opencode_async(lambda ok, detail: None if ok else self._show_banner(detail or "Reload failed"))
+            if self._entry_requires_reload(entry):
+                reload_opencode_async(lambda ok, detail: None if ok else self._show_banner(detail or "Reload failed"))
 
         dialog.connect("response", _on_resp)
         dialog.present(self)

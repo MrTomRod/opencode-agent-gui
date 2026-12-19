@@ -10,13 +10,18 @@ from config_store import (
     ConfigError,
     JsoncParseError,
     YamlValidationError,
+    activate_profile,
     agent_to_yaml,
     create_agent,
+    create_profile,
     delete_agent,
+    delete_profile,
+    discover_profiles,
     parse_agent_markdown,
     parse_jsonc,
     resolve_config_scope,
     save_agent_from_yaml,
+    select_profile,
     serialize_agent_markdown,
     strip_jsonc,
     update_jsonc_agent,
@@ -202,6 +207,109 @@ class TestScopeAndPersistence(unittest.TestCase):
             # Invalid agent name rejected
             with self.assertRaises(ConfigError):
                 create_agent(scope, name="../escape", model="google/gemini-3.8-flash")
+
+
+class TestAgentProfiles(unittest.TestCase):
+    def _setup_profiles_dir(self, base: Path) -> None:
+        (base / "opencode.jsonc").write_text(
+            '{\n  "agents": {\n    "title": { "model": "openrouter/deepseek/deepseek-v4.1-flash-1017" }\n  }\n}\n',
+            encoding="utf-8",
+        )
+        anth = base / "agents"
+        anth.mkdir()
+        (anth / ".slug").write_text("anthropic\n", encoding="utf-8")
+        (anth / "manager.md").write_text(
+            "---\nmodel: claude-agent/opus\nmode: primary\n---\n\nAnthropic manager.\n",
+            encoding="utf-8",
+        )
+
+        oai = base / "agents-openai"
+        oai.mkdir()
+        (oai / ".slug").write_text("openai\n", encoding="utf-8")
+        (oai / "manager.md").write_text(
+            "---\nmodel: openai/gpt-6.3-astra\nmode: primary\n---\n\nOpenAI manager.\n",
+            encoding="utf-8",
+        )
+
+    def test_discover_select_edit_inactive_and_activate_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "opencode"
+            base.mkdir()
+            self._setup_profiles_dir(base)
+
+            profiles = discover_profiles(base)
+            self.assertEqual([(p.slug, p.is_active) for p in profiles], [("anthropic", True), ("openai", False)])
+
+            scope = resolve_config_scope(config_arg=base)
+            self.assertIsNotNone(scope.selected_profile)
+            assert scope.selected_profile is not None
+            self.assertEqual(scope.selected_profile.slug, "anthropic")
+            self.assertFalse(scope.is_viewing_inactive_profile)
+
+            # Switch to inactive openai profile and edit without activating
+            openai_prof = next(p for p in scope.profiles if p.slug == "openai")
+            select_profile(scope, openai_prof.path)
+            self.assertTrue(scope.is_viewing_inactive_profile)
+            self.assertEqual(scope.selected_profile.slug, "openai")
+
+            mgr = next(a for a in scope.agents if a.name == "manager")
+            self.assertEqual(mgr.model_display, "openai/gpt-6.3-astra")
+            save_agent_from_yaml(mgr, "model: openai/gpt-6.2-sol\nmode: primary\nprompt: |\n  Edited.\n")
+            self.assertIn("openai/gpt-6.2-sol", (base / "agents-openai" / "manager.md").read_text(encoding="utf-8"))
+            # Active anthropic directory remains untouched
+            self.assertIn("claude-agent/opus", (base / "agents" / "manager.md").read_text(encoding="utf-8"))
+
+            # Activate openai -> swaps agents/ <-> agents-openai/ using .slug
+            activate_profile(scope, scope.selected_profile)
+            self.assertFalse(scope.is_viewing_inactive_profile)
+            self.assertEqual(scope.selected_profile.slug, "openai")
+            self.assertTrue((base / "agents-anthropic").is_dir())
+            self.assertFalse((base / "agents-openai").exists())
+            self.assertEqual((base / "agents" / ".slug").read_text(encoding="utf-8").strip(), "openai")
+            self.assertEqual((base / "agents-anthropic" / ".slug").read_text(encoding="utf-8").strip(), "anthropic")
+            self.assertIn("openai/gpt-6.2-sol", (base / "agents" / "manager.md").read_text(encoding="utf-8"))
+
+            # Swap back to anthropic
+            anth_prof = next(p for p in scope.profiles if p.slug == "anthropic")
+            activate_profile(scope, anth_prof)
+            self.assertEqual(scope.selected_profile.slug, "anthropic")
+            self.assertTrue((base / "agents-openai").is_dir())
+            self.assertFalse((base / "agents-anthropic").exists())
+            self.assertIn("claude-agent/opus", (base / "agents" / "manager.md").read_text(encoding="utf-8"))
+
+    def test_create_clone_delete_and_collision_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "opencode"
+            base.mkdir()
+            self._setup_profiles_dir(base)
+
+            scope = resolve_config_scope(config_arg=base)
+            # Clone anthropic into google
+            google_prof = create_profile(scope, slug="google", clone_from=scope.selected_profile)
+            self.assertEqual(google_prof.slug, "google")
+            self.assertFalse(google_prof.is_active)
+            self.assertTrue((base / "agents-google" / ".slug").is_file())
+            self.assertTrue((base / "agents-google" / "manager.md").is_file())
+
+            # Duplicate slug rejected
+            with self.assertRaises(ConfigError):
+                create_profile(scope, slug="google")
+
+            # Cannot delete active profile
+            active_prof = next(p for p in scope.profiles if p.is_active)
+            with self.assertRaises(ConfigError):
+                delete_profile(scope, active_prof)
+
+            # Delete inactive google profile
+            delete_profile(scope, google_prof)
+            self.assertFalse((base / "agents-google").exists())
+            self.assertEqual(scope.selected_profile.slug, "anthropic")
+
+            # Collision guard on activate when agents-<old_slug> already exists
+            (base / "agents-anthropic").mkdir()
+            openai_prof = next(p for p in scope.profiles if p.slug == "openai")
+            with self.assertRaises(ConfigError):
+                activate_profile(scope, openai_prof)
 
 
 if __name__ == "__main__":
